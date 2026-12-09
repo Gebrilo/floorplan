@@ -6,6 +6,8 @@
 //                            { fw, url }                        the file itself is the screen (file-based routers)
 //                            { fw, url, comp, spec, files }     a router entry pointing at a component (resolved by import)
 //                            { fw, url, target }                a router config naming the screen's file path
+//                          A route whose address is a name instead of text (path: paths.orders.path) has no url
+//                          yet: it carries { parts, consts } and buildScreens reads the address where it's kept.
 // buildScreens(ctx)      — called by build.mjs with { graph, scan, arch, root } after the graph is built.
 //                          Returns graph.screens: [{ id, url, file, app, fw, name, description, behind: [{ id, note, kind }] }]
 //                          kind: screen | part | request | server | data | outside (in that order, ~16 items).
@@ -53,7 +55,7 @@ export function findScreens(src, file) {
   }
   // de-dupe within a file
   const seen = new Set();
-  return out.filter((s) => { const k = `${s.url}|${s.comp || ''}|${s.spec || ''}|${s.target || ''}`; if (seen.has(k)) return false; seen.add(k); return true; });
+  return out.filter((s) => { const k = `${s.url ?? JSON.stringify(s.parts)}|${s.comp || ''}|${s.spec || ''}|${s.target || ''}`; if (seen.has(k)) return false; seen.add(k); return true; });
 }
 
 /** Turn file-router segments into a URL. Returns null when the file isn't routable (private folders, intercepts). */
@@ -166,15 +168,26 @@ function importBindings(code) {
 const ROUTER_SIGNAL = /createBrowserRouter|createHashRouter|createMemoryRouter|createRoutesFromElements|useRoutes|RouterProvider|createRouter|new\s+(?:Vue)?Router\s*\(|RouteRecordRaw|RouteObject|provideRouter|RouterModule|Routes\s*=\s*\[|\broutes\s*(?::\s*[\w<>[\]][\w<>[\] \t]{0,200})?=\s*\[/;
 
 function routerScreens(src, file) {
-  const code = blankBlockComments(src).replace(/(^|[^:"'`\\])\/\/[^\n]*/g, (m, pre) => pre + ' '.repeat(m.length - pre.length));
+  const code = uncomment(src);
   const out = [];
   const bindings = importBindings(code);
   const nests = new Map(); // hint -> nesting depth; a layout and its index child share a URL, the child wins
-  const make = (fw, url, comp, spec, nest = 0) => {
-    if (!url || isCatchAll(url.replace(/^\//, ''))) return;
+  // `parts` instead of `url`: the address, or one above it, is a name (see namedAddress)
+  const make = (fw, url, comp, spec, nest = 0, parts = null) => {
+    if (!parts && (!url || isCatchAll(url.replace(/^\//, '')))) return;
     spec = spec || (comp ? bindings.get(comp.split('.')[0]) : null) || null;
     if (!comp && !spec) return;
-    const hint = { fw, url, ...(comp ? { comp } : {}), ...(spec ? { spec } : {}) };
+    const hint = { fw, ...(parts ? { parts } : { url }), ...(comp ? { comp } : {}), ...(spec ? { spec } : {}) };
+    // where each name comes from: the scanner resolves this file's imports after the hooks run, so read them lazily
+    if (parts) Object.defineProperty(hint, 'consts', { enumerable: true, get: () => {
+      const from = {};
+      for (const part of parts) {
+        const name = part.ref?.split('.')[0];
+        const imp = name && (file.imports || []).find((i) => i.locals && Object.hasOwn(i.locals, name) && i.files?.length);
+        if (imp) from[name] = { file: imp.files[0], name: imp.locals[name] };
+      }
+      return from;
+    } });
     // the scanner resolves this file's imports after the hooks run; read them lazily when scan.json is written
     if (spec) Object.defineProperty(hint, 'files', { enumerable: true, get: () => (file.imports || []).find((i) => i.spec === spec && i.files?.length)?.files });
     nests.set(hint, nest);
@@ -239,13 +252,15 @@ function routerScreens(src, file) {
   if (ROUTER_SIGNAL.test(code)) {
     const recs = [];
     const closeBrace = bracketCloser(code, '{', '}');
-    for (const m of code.matchAll(/\bpath\s*:\s*(["'`])([^"'`]*)\1|\bindex\s*:\s*true\b/g)) {
+    for (const m of code.matchAll(/\bpath\s*:\s*(?:(["'`])([^"'`]*)\1|([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?=\s*(?:[,}]|as\b|satisfies\b)|[ \t]*\r?\n))|\bindex\s*:\s*true\b/g)) {
+      const ref = m[3] && !NOT_A_NAME.test(m[3]) ? m[3] : null;
+      if (m[3] && !ref) continue;
       const open = enclosingBrace(code, m.index);
       if (open < 0) continue;
       const close = closeBrace(open);
       if (close < 0) continue;
-      if (recs.some((r) => r.open === open)) { const r = recs.find((x) => x.open === open); if (m[2] != null) r.path = m[2]; continue; }
-      recs.push({ open, close, path: m[2] ?? null, index: m[2] == null });
+      if (recs.some((r) => r.open === open)) { const r = recs.find((x) => x.open === open); if (m[2] != null) r.path = m[2]; else if (ref && r.path == null) r.ref = ref; continue; }
+      recs.push({ open, close, path: m[2] ?? null, ref, index: m[2] == null && !ref });
       if (recs.length >= MAX_RECORDS) break;
     }
     // each record is read in full, and one holding the others holds all of their text too: a real table is read
@@ -259,18 +274,156 @@ function routerScreens(src, file) {
       let base = '';
       for (const o of parents) if (o.path != null) base = joinUrl(base, o.path);
       const url = r.path != null ? joinUrl(base, r.path) : (base || '/');
+      // a name anywhere on the way down: the address is put together in buildScreens, once the name can be read
+      const named = [...parents, r].some((o) => o.path == null && o.ref);
+      const parts = named ? [...parents, r].filter((o) => o.path != null || o.ref).map((o) => (o.path != null ? o.path : { ref: o.ref, ...(o === r ? { own: true } : {}) })) : null;
       const raw = code.slice(r.open + 1, r.close);
       let comp = null, spec = null;
       const el = /\belement\s*:\s*</.exec(own);
       if (el) comp = pickComponent([...own.slice(el.index).split(/,\s*\n/)[0].matchAll(/<([A-Z][\w.]*)/g)].map((x) => x[1]));
       comp = comp || /\b(?:component|Component)\s*:\s*([A-Z][\w$.]*)/.exec(own)?.[1] || null;
-      if (!comp) spec = /\b(?:component|Component|lazy|loadComponent|element)\s*:[^,\n]*?import\(\s*["']([^"']+)["']/.exec(raw.replace(/\bchildren\s*:\s*\[[\s\S]*$/, ''))?.[1] || null;
-      if (comp || spec) make(/\.vue["']|createRouter|VueRouter|RouteRecordRaw/.test(code) ? 'vue-router' : /RouterModule|provideRouter|loadComponent/.test(code) ? 'angular' : 'react-router', url, comp, spec, parents.length);
+      const own1 = raw.replace(/\bchildren\s*:\s*\[[\s\S]*$/, '');
+      if (!comp) spec = /\b(?:component|Component|lazy|loadComponent|element)\s*:[^,\n]*?import\(\s*["']([^"']+)["']/.exec(own1)?.[1]
+        // the import on the line after its key: lazy: lazyPage(\n import("./Orders"), …)
+        || /\b(?:component|Component|lazy|loadComponent|element)\s*:[^,]{0,200}?import\(\s*["']([^"']+)["']/.exec(own1)?.[1] || null;
+      if (comp || spec) make(/\.vue["']|createRouter|VueRouter|RouteRecordRaw/.test(code) ? 'vue-router' : /RouterModule|provideRouter|loadComponent/.test(code) ? 'angular' : 'react-router', url, comp, spec, parents.length, parts);
     }
   }
   const best = new Map();
-  for (const h of out) if (!best.has(h.url) || (nests.get(h) || 0) > (nests.get(best.get(h.url)) || 0)) best.set(h.url, h);
-  return out.filter((h) => best.get(h.url) === h);
+  const at = (h) => h.url ?? JSON.stringify(h.parts);
+  for (const h of out) if (!best.has(at(h)) || (nests.get(h) || 0) > (nests.get(best.get(at(h))) || 0)) best.set(at(h), h);
+  return out.filter((h) => best.get(at(h)) === h);
+}
+
+// ---------- addresses kept by name ----------
+// Many apps keep every address in one place and name it in the route table:
+//   export const paths = { orders: { path: '/orders', detail: { path: '/orders/:id' } } }      (paths.ts)
+//   { path: paths.orders.detail.path, lazy: () => import('./OrderDetail') }                     (a route table)
+// The scan sees one file at a time, so it records the name; these read the text the name stands for.
+const NOT_A_NAME = /^(string|number|boolean|any|unknown|never|void|object|true|false|null|undefined|this)\b/;
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const uncomment = (src) => blankBlockComments(src).replace(/(^|[^:"'`\\])\/\/[^\n]*/g, (m, pre) => pre + ' '.repeat(m.length - pre.length));
+
+/**
+ * The keys an object literal has itself, each with where its value starts and ends. `open` is its "{".
+ * A route table names the same object for every page, so each object is read once (buildScreens empties the notes).
+ */
+let entriesRead = new Map(); // file text -> "{" -> entries
+function objectEntries(s, open) {
+  if (!entriesRead.has(s)) entriesRead.set(s, new Map());
+  const known = entriesRead.get(s);
+  if (!known.has(open)) known.set(open, readEntries(s, open));
+  return known.get(open);
+}
+function readEntries(s, open) {
+  const entries = new Map();
+  let depth = 0, q = null, keyStart = open + 1, key = null, valueStart = -1;
+  const flush = (end) => { if (key && !entries.has(key)) entries.set(key, [valueStart, end]); key = null; valueStart = -1; };
+  for (let i = open + 1; i < s.length && i < open + 400000; i++) {
+    const c = s[i];
+    if (q) { if (c === '\\') i++; else if (c === q) q = null; continue; }
+    if (c === '"' || c === "'" || c === '`') q = c;
+    else if (c === '{' || c === '[' || c === '(') depth++;
+    else if (c === '}' || c === ']' || c === ')') { if (depth === 0) { flush(i); return entries; } depth--; }
+    else if (depth === 0 && c === ',') { flush(i); keyStart = i + 1; }
+    else if (depth === 0 && c === ':' && key == null) {
+      const k = /^\s*(?:(["'])([^"']*)\1|([A-Za-z_$][\w$]*))\s*$/.exec(s.slice(keyStart, i));
+      key = k ? (k[2] ?? k[3]) : ''; // '': a key that can't be read (computed, a method's return type); its value is skipped
+      valueStart = i + 1;
+    }
+  }
+  return entries;
+}
+
+/**
+ * The text a name stands for in one file: constantText(code, 'paths', ['orders', 'path']) → '/orders'.
+ * Reads const objects (nested, `as const`, wrapped in a call like Object.freeze), plain string constants,
+ * string enums, and one name standing for another in the same file. null for anything worked out when the app runs.
+ */
+function constantText(code, name, members, depth = 0) {
+  if (depth > 6) return null;
+  const en = new RegExp(`\\benum\\s+${esc(name)}\\s*\\{`).exec(code);
+  if (en && members.length === 1) {
+    const body = code.slice(en.index + en[0].length, code.indexOf('}', en.index));
+    return new RegExp(`(?:^|[,{\\s])${esc(members[0])}\\s*=\\s*(["'])([^"']*)\\1`).exec(body)?.[2] ?? null;
+  }
+  const decl = new RegExp(`\\b(?:const|let|var)\\s+${esc(name)}\\b[^=;]{0,300}?=(?![=>])\\s*`).exec(code);
+  return decl ? valueText(code, decl.index + decl[0].length, code.length, members, depth) : null;
+}
+function valueText(code, from, to, members, depth) {
+  let i = from;
+  while (i < to && /\s/.test(code[i])) i++;
+  // a call around the value: Object.freeze({ … }), defineRoutes({ … })
+  const wrap = /^(?:[A-Za-z_$][\w$.]*\s*\(\s*)+/.exec(code.slice(i, i + 200));
+  if (wrap && /^[{"'`]/.test(code[i + wrap[0].length] || '')) i += wrap[0].length;
+  const c = code[i];
+  if (c === '{') {
+    if (!members.length) return null;
+    const span = objectEntries(code, i).get(members[0]);
+    return span ? valueText(code, span[0], span[1], members.slice(1), depth) : null;
+  }
+  if (c === '"' || c === "'" || c === '`') {
+    if (members.length) return null;
+    let end = i + 1;
+    while (end < to && code[end] !== c) end += code[end] === '\\' ? 2 : 1;
+    if (end >= to && code[end] !== c) return null;
+    let text = code.slice(i + 1, end), ok = true;
+    // `${BASE}/orders`: another constant of this file inside the text
+    if (c === '`') text = text.replace(/\$\{\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\}/g, (_, inner) => {
+      const [n, ...rest] = inner.split('.');
+      const v = constantText(code, n, rest, depth + 1);
+      if (v == null) ok = false;
+      return v ?? '';
+    });
+    return ok && !text.includes('${') ? text : null;
+  }
+  // one name standing for another: orders: ORDER_PATHS, or path: ORDERS
+  const other = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:as\b[^,}]*|satisfies\b[^,}]*)?$/.exec(code.slice(i, Math.min(to, i + 400)).split(/[;\n]/)[0].trim());
+  if (other && !NOT_A_NAME.test(other[1])) {
+    const [n, ...rest] = other[1].split('.');
+    return constantText(code, n, [...rest, ...members], depth + 1);
+  }
+  return null;
+}
+
+/**
+ * The address a named route part stands for: "paths.orders.path" as written in `fromFile`, where `consts` says
+ * which file each imported name comes from. `read(p)` gives a file's text, `imported(p)` the files it imports
+ * (followed for a name passed along by an index file: export { paths } from './paths').
+ */
+function namedAddress(ref, fromFile, consts, read, imported) {
+  let [name, ...members] = ref.split('.');
+  let file = fromFile;
+  const c = consts?.[name];
+  if (c?.file) {
+    file = c.file;
+    if (c.name === '*') { if (!members.length) return null; name = members.shift(); }
+    else if (c.name !== 'default') name = c.name;
+    else {
+      const code = read(file);
+      const def = code && /\bexport\s+default\s+(?:([A-Za-z_$][\w$]*)\s*(?:;|$|\n)|(?=[{"'`]|[A-Za-z_$][\w$.]*\s*\())/m.exec(code);
+      if (!def) return null;
+      if (def[1]) name = def[1];
+      else return valueText(code, def.index + def[0].length, code.length, members, 0);
+    }
+  }
+  const seen = new Set();
+  let queue = [file];
+  for (let hop = 0; hop < 3 && queue.length; hop++) {
+    const next = [];
+    for (const p of queue) {
+      if (seen.has(p) || seen.size >= 40) continue;
+      seen.add(p);
+      const code = read(p);
+      if (code == null) continue;
+      const v = constantText(code, name, members);
+      if (v != null) return v;
+      // only an index file that passes the name along is followed further
+      if (new RegExp(`\\bexport\\s*(?:\\*|\\{[^}]*\\b${esc(name)}\\b[^}]*\\})\\s*from\\b`).test(code)) next.push(...imported(p));
+    }
+    queue = next;
+  }
+  return null;
 }
 
 /** Index of the '>' that closes a JSX opening tag starting at i (skips braces and strings). */
@@ -396,9 +549,33 @@ export function buildScreens({ graph, scan, root }) {
     }
     return h.comp ? from : null; // component defined in the router file itself
   };
+  // a route whose address is a name: read the text it stands for, and join it the way the scan joins text
+  entriesRead = new Map();
+  const codeCache = new Map();
+  const readCode = (p) => {
+    if (!codeCache.has(p)) { let v = null; try { if (root && files.has(p)) v = uncomment(fs.readFileSync(path.join(root, p), 'utf8')); } catch {} codeCache.set(p, v); }
+    return codeCache.get(p);
+  };
+  const named = new Map(); // a route table names the same few places over and over
+  const textOfName = (from, h, ref) => {
+    const k = `${from}\n${ref}`;
+    if (!named.has(k)) named.set(k, namedAddress(ref, from, h.consts, readCode, (p) => edgesFrom.get(p) || []));
+    return named.get(k);
+  };
+  const namedUrl = (from, h) => {
+    let base = '';
+    for (const part of h.parts) {
+      const text = typeof part === 'string' ? part : (typeof part?.ref === 'string' ? textOfName(from, h, part.ref) : null);
+      if (text == null) { if (part?.own) return null; continue; } // a name above it that can't be read is left out, as it always was
+      base = joinUrl(base, text);
+    }
+    const url = base || '/';
+    return isCatchAll(url.replace(/^\//, '')) ? null : url;
+  };
   const routed = []; // router entries: { url, file, fw }
   const pageHints = [];
-  for (const f of scanFiles) for (const h of f.screens || []) {
+  for (const f of scanFiles) for (let h of f.screens || []) {
+    if (h && Array.isArray(h.parts) && h.url == null) { const url = namedUrl(f.path, h); if (url) h = { ...h, url }; }
     if (!h || typeof h.url !== 'string') continue;
     if (h.comp || h.spec || h.target) { const file = resolveHint(f.path, h); if (file) routed.push({ url: h.url, file, fw: h.fw }); }
     else pageHints.push({ url: h.url, file: f.path, fw: h.fw });
@@ -449,7 +626,6 @@ export function buildScreens({ graph, scan, root }) {
     return ranges.map(([a, b]) => ls.slice(a - 1, Math.min(b, ls.length)).join('\n')).join('\n');
   };
   const inRanges = (line, ranges) => !ranges || ranges.some(([a, b]) => line >= a && line <= b);
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const stemName = (p) => { const b = P.basename(p).replace(/\.[^.]+$/, ''); return /^(index|__init__|route|page)$/.test(b) ? P.basename(P.dirname(p)) : b; };
   /** Which of a file's outgoing import links are used inside `text`, and what names/members they're used for. */
   const usedImports = (p, text, filter) => {
